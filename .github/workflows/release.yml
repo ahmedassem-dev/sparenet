@@ -1,0 +1,148 @@
+# Builds SpareNet.exe on GitHub's own Windows machines and attaches it
+# to a Release.  Building here rather than on a personal laptop means anyone can
+# see exactly which source produced the download, and the build-provenance
+# attestation lets them prove it:
+#     gh attestation verify SpareNet.exe --repo <owner>/<repo>
+#
+# Code signing (SignPath Foundation) switches itself on once these exist in the
+# repository's Settings -> Secrets and variables -> Actions:
+#     secret   SIGNPATH_API_TOKEN
+#     variable SIGNPATH_ORGANIZATION_ID
+#     variable SIGNPATH_PROJECT_SLUG          (e.g. sparenet)
+#     variable SIGNPATH_SIGNING_POLICY_SLUG   (e.g. release-signing)
+# Until then releases are built and published unsigned.  Each signing request
+# waits up to an hour for manual approval in SignPath.
+#
+# To publish a version:  git tag v1.0.0 && git push origin v1.0.0
+# To test a build without releasing:  Actions tab -> Release -> Run workflow
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write        # create the Release and upload the .exe
+  actions: read          # SignPath reads the unsigned build artifact
+  id-token: write        # build-provenance attestation
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip "pyinstaller>=6,<7"
+
+      - name: Check the source compiles
+        run: python -m py_compile SpareNet.pyw
+
+      - name: Write version details into the .exe
+        # SignPath requires the product name to match the project and the
+        # version to be the same in every field of a build.
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}"
+          if ($v -notmatch '^v\d+\.\d+\.\d+$') { $v = "v0.0.0" }
+          $v = $v.TrimStart('v')
+          $p = $v.Split('.')
+          "VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $t = @"
+          VSVersionInfo(
+            ffi=FixedFileInfo(filevers=($($p[0]), $($p[1]), $($p[2]), 0), prodvers=($($p[0]), $($p[1]), $($p[2]), 0)),
+            kids=[
+              StringFileInfo([StringTable('040904B0', [
+                StringStruct('CompanyName', 'SpareNet project'),
+                StringStruct('FileDescription', 'SpareNet'),
+                StringStruct('FileVersion', '$v'),
+                StringStruct('InternalName', 'SpareNet'),
+                StringStruct('LegalCopyright', 'GPL-3.0-only'),
+                StringStruct('OriginalFilename', 'SpareNet.exe'),
+                StringStruct('ProductName', 'SpareNet'),
+                StringStruct('ProductVersion', '$v')])]),
+              VarFileInfo([VarStruct('Translation', [1033, 1200])])
+            ]
+          )
+          "@
+          $t | Out-File -Encoding utf8 version_info.txt
+          Get-Content version_info.txt
+
+      - name: Build SpareNet.exe
+        # --uac-admin   : asks for administrator rights up front (the program
+        #                 changes the routing table and cannot work without them)
+        # --windowed    : no console window behind the strip
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed --uac-admin
+          --version-file version_info.txt
+          --name SpareNet SpareNet.pyw
+
+      - name: Keep the unsigned build
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpareNet-unsigned
+          path: dist/SpareNet.exe
+
+      - name: Sign with SignPath
+        if: ${{ env.SIGNPATH_ORG != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - name: Use the signed file
+        if: ${{ env.SIGNPATH_ORG != '' }}
+        shell: pwsh
+        run: |
+          Copy-Item signed/SpareNet.exe dist/SpareNet.exe -Force
+          Get-AuthenticodeSignature dist/SpareNet.exe | Format-List Status, SignerCertificate
+
+      - name: SHA-256 checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist/SpareNet.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  SpareNet.exe" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/SpareNet.exe
+
+      - name: Keep the final build as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpareNet
+          path: |
+            dist/SpareNet.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish the Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SpareNet.exe
+            dist/SHA256SUMS.txt
+          body: |
+            **Code signing policy:** see [CODE_SIGNING_POLICY.md](https://github.com/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md).
+            Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)${{ env.SIGNPATH_ORG == '' && ' (pending approval: this build is unsigned)' || '' }}.
+
+            Check the download: compare it with `SHA256SUMS.txt`, or run
+            `gh attestation verify SpareNet.exe --repo ${{ github.repository }}`.
+          generate_release_notes: true
